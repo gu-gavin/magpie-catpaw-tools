@@ -775,6 +775,7 @@ async function* runTurn(token, { conversationId, message, modelType, toolConfigs
   const decoder = new TextDecoder()
   const reader = res.body.getReader()
   let buffered = ""
+  try {
   for (;;) {
     const { done, value } = await reader.read()
     if (done) break
@@ -813,6 +814,10 @@ async function* runTurn(token, { conversationId, message, modelType, toolConfigs
         yield frame.message
       }
     }
+  }
+  } finally {
+    await reader.cancel().catch(() => {})
+    reader.releaseLock()
   }
 }
 
@@ -1190,9 +1195,16 @@ export async function CatPawToolsAuthPlugin({ directory } = {}) {
                 )
               }
 
+              const turnAbort = new AbortController()
+              const callerSignal = requestSignal(input, init) ?? AbortSignal.timeout(15 * 60_000)
+              const signal = AbortSignal.any([callerSignal, turnAbort.signal])
+              let demand, cancelled = false
+              const wake = () => { demand?.(); demand = null }
+              signal.addEventListener("abort", wake, { once: true })
               const stream = new ReadableStream({
-                async start(controller) {
+                start(controller) {
                   controller.enqueue(chunk({ role: "assistant" }, null))
+                  void (async () => {
                   try {
                     for await (const msg of runTurn(token, {
                       conversationId,
@@ -1200,8 +1212,11 @@ export async function CatPawToolsAuthPlugin({ directory } = {}) {
                       modelType: modelTypeOf(model, token),
                       toolConfigs,
                       systemPrompt,
-                      signal: requestSignal(input, init),
+                      signal,
                     })) {
+                      while (controller.desiredSize <= 0 && !cancelled && !signal.aborted) await new Promise(resolve => { demand = resolve })
+                      if (cancelled) return
+                      signal.throwIfAborted()
                       for (const c of msg.content ?? []) {
                         if (c.type === "text") {
                           const r = differ.reasoning(msg.messageId, c.reasoningContent ?? "")
@@ -1247,11 +1262,13 @@ export async function CatPawToolsAuthPlugin({ directory } = {}) {
                     }
                     controller.enqueue(encoder.encode("data: [DONE]\n\n"))
                   } catch (e) {
+                    if (cancelled) return
                     // headers are already out, so the status cannot change:
                     // say it in the frame instead, with the same typing the
                     // non-streaming path would have used
                     const mapped = stepError(e, account)
                     const body = await mapped.json().catch(() => null)
+                    if (cancelled) return
                     const upstream = body?.error ?? {}
                     const error = {
                       message: upstream.message ?? String(e?.message ?? e),
@@ -1263,8 +1280,17 @@ export async function CatPawToolsAuthPlugin({ directory } = {}) {
                       encoder.encode(`data: ${JSON.stringify({ error })}\n\n`),
                     )
                     controller.enqueue(encoder.encode("data: [DONE]\n\n"))
+                  } finally {
+                    signal.removeEventListener("abort", wake)
                   }
-                  controller.close()
+                  if (!cancelled) controller.close()
+                  })()
+                },
+                pull() { wake() },
+                cancel() {
+                  cancelled = true
+                  turnAbort.abort()
+                  wake()
                 },
               })
               return new Response(stream, {
